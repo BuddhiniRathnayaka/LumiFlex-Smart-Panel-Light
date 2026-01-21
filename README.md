@@ -5,7 +5,7 @@
 ## Project Overview
 Lumi-Flex is a WiFi-enabled smart panel lighting system that provides adjustable brightness and tunable color temperature for improved user comfort in work and relaxation environments. The system integrates an ESP32-based embedded controller with a mobile application for real-time wireless control.
 
-This project demonstrates skills in embedded firmware development, IoT communication, PWM-based LED control, PCB design, and hardware–software integration.
+This project demonstrates skills in embedded firmware development, IoT communication, PWM-based LED control, PCB design, and hardware-software integration.
 
 ---
 
