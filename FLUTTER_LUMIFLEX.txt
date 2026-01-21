@@ -1,0 +1,691 @@
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+void main() {
+  runApp(const ESP32App());
+}
+
+class ESP32App extends StatelessWidget {
+  const ESP32App({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'LumiFlex - LED Controller',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF00ACC1),
+          brightness: Brightness.dark,
+        ),
+        scaffoldBackgroundColor: const Color(0xFF0A0E27),
+        appBarTheme: const AppBarTheme(
+          centerTitle: true,
+          elevation: 0,
+          backgroundColor: Color(0xFF1A1F3A),
+        ),
+      ),
+      home: const LEDControlPage(), 
+    );
+  }
+}
+
+// ========== PAGE 1: LED CONTROL (The Home Screen) ==========
+class LEDControlPage extends StatefulWidget {
+  final String? detectedIP;
+
+  const LEDControlPage({super.key, this.detectedIP});
+
+  @override
+  State<LEDControlPage> createState() => _LEDControlPageState();
+}
+
+class _LEDControlPageState extends State<LEDControlPage> {
+  late TextEditingController ipController;
+  WebSocketChannel? channel;
+  bool isConnected = false;
+  bool isLEDOn = true;
+
+  double brightness = 1.0;
+  double colorTemp = 0.5;
+
+  @override
+  void initState() {
+    super.initState();
+    // Default to 'esp32.local' if no IP was passed from the setup screen
+    ipController = TextEditingController(
+      text: widget.detectedIP ?? "esp32.local",
+    );
+
+    // AUTO-CONNECT ON STARTUP
+    Future.delayed(Duration.zero, () {
+      connectWebSocket();
+    });
+  }
+
+  void connectWebSocket() {
+    try {
+      final ip = ipController.text;
+      // Close existing connection if any
+      channel?.sink.close();
+      
+      channel = WebSocketChannel.connect(Uri.parse('ws://$ip:8080/ws'));
+
+      setState(() => isConnected = true);
+
+      channel!.stream.listen(
+        (message) {
+          debugPrint('Received: $message');
+          // Optional: Parse incoming state here to update UI if changed by another phone
+        },
+        onError: (error) {
+          debugPrint('WebSocket error: $error');
+          setState(() => isConnected = false);
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text("Connection lost. check WiFi.")),
+            );
+          }
+        },
+        onDone: () {
+          debugPrint('WebSocket closed');
+          setState(() => isConnected = false);
+        },
+      );
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("Connected to LumiFlex"),
+            backgroundColor: Colors.green,
+            duration: Duration(seconds: 2),
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint('Connection error: $e');
+      setState(() => isConnected = false);
+    }
+  }
+
+  Future<void> findESP32IP() async {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text("Searching for ESP32...")),
+    );
+
+    try {
+      // Try mDNS first
+      final res = await http
+          .get(Uri.parse("http://esp32.local/status"))
+          .timeout(const Duration(seconds: 4));
+
+      if (res.statusCode == 200) {
+        final data = json.decode(res.body);
+        setState(() {
+          ipController.text = data['ip'];
+        });
+        connectWebSocket(); // Auto connect after finding
+        return;
+      }
+    } catch (e) {
+      debugPrint("mDNS lookup failed: $e");
+    }
+    
+    // If mDNS fails, user might need to check router or use setup
+    if(mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+         const SnackBar(content: Text("Could not find ESP32 automatically.")),
+      );
+    }
+  }
+
+  void sendUpdate() {
+    if (!isConnected || channel == null) return;
+
+    final msg = json.encode({
+      'brightness': brightness,
+      'colorTemp': colorTemp,
+      'isOn': isLEDOn,
+    });
+
+    try {
+      channel!.sink.add(msg);
+    } catch (e) {
+      debugPrint('Send error: $e');
+      setState(() => isConnected = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    channel?.sink.close();
+    ipController.dispose();
+    super.dispose();
+  }
+
+  Color _getLEDPreviewColor() {
+    final hue = (1.0 - colorTemp) * 30; // 0-30 degrees (orange to red)
+    final saturation = 1.0;
+    final lightness = brightness * 0.5 + 0.25;
+    return HSLColor.fromAHSL(1.0, hue, saturation, lightness).toColor();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text("LumiFlex Controller"),
+        backgroundColor: const Color(0xFF1A1F3A),
+        foregroundColor: Colors.white,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.settings),
+            tooltip: "Setup New Device",
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (context) => const APConnectPage()),
+              );
+            },
+          ),
+        ],
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        child: Column(
+          children: [
+            // LED Preview & ON/OFF
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Color(0xFF1A1F3A), Color(0xFF2C3E50)],
+                ),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(
+                  color: const Color(0xFF00ACC1).withOpacity(0.3),
+                  width: 2,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: _getLEDPreviewColor().withOpacity(0.3),
+                    blurRadius: 15,
+                    spreadRadius: 3,
+                  ),
+                ],
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 80,
+                    height: 80,
+                    decoration: BoxDecoration(
+                      color: isLEDOn
+                          ? _getLEDPreviewColor()
+                          : Colors.grey.shade700,
+                      shape: BoxShape.circle,
+                      boxShadow: isLEDOn
+                          ? [
+                              BoxShadow(
+                                color: _getLEDPreviewColor().withOpacity(0.6),
+                                blurRadius: 20,
+                                spreadRadius: 5,
+                              ),
+                            ]
+                          : [],
+                    ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          "${(brightness * 100).toInt()}%",
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          isConnected ? "Connected ✓" : "Disconnected",
+                          style: TextStyle(
+                            color: isConnected
+                                ? Colors.green.shade300
+                                : Colors.red.shade300,
+                            fontSize: 12,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: isLEDOn
+                                ? const Color(0xFF00ACC1)
+                                : Colors.grey.shade600,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 20,
+                              vertical: 8,
+                            ),
+                            minimumSize: const Size(0, 36),
+                          ),
+                          onPressed: () {
+                            setState(() => isLEDOn = !isLEDOn);
+                            sendUpdate();
+                          },
+                          child: Text(isLEDOn ? "ON" : "OFF"),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+
+            // Connection Section
+            Card(
+              elevation: 2,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      "Connection Address",
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: ipController,
+                      decoration: InputDecoration(
+                        hintText: "esp32.local",
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        prefixIcon: const Icon(
+                          Icons.computer,
+                          color: Color(0xFF00ACC1),
+                          size: 18,
+                        ),
+                        filled: true,
+                        fillColor: const Color(0xFF0A0E27),
+                        hintStyle: const TextStyle(color: Colors.white38),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            icon: const Icon(Icons.wifi, size: 18),
+                            label: const Text(
+                              "Reconnect",
+                              style: TextStyle(fontSize: 12),
+                            ),
+                            style: OutlinedButton.styleFrom(
+                              side: const BorderSide(
+                                color: Color(0xFF00ACC1),
+                                width: 1.5,
+                              ),
+                              foregroundColor: const Color(0xFF00ACC1),
+                            ),
+                            onPressed: connectWebSocket,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        FilledButton.icon(
+                          icon: const Icon(Icons.search, size: 18),
+                          label: const Text(
+                            "Scan",
+                            style: TextStyle(fontSize: 12),
+                          ),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: const Color(0xFF00ACC1),
+                            foregroundColor: Colors.white,
+                          ),
+                          onPressed: findESP32IP,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            if (isConnected) ...[
+              // Brightness Slider
+              Card(
+                elevation: 2,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.brightness_6, color: Colors.amber.shade600, size: 20),
+                          const SizedBox(width: 8),
+                          const Text("Brightness"),
+                        ],
+                      ),
+                      Slider(
+                        value: brightness,
+                        min: 0.1,
+                        max: 1.0,
+                        divisions: 90,
+                        activeColor: const Color(0xFFF39C12),
+                        onChanged: (value) {
+                          setState(() => brightness = value);
+                          sendUpdate();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // Temperature Slider
+              Card(
+                elevation: 2,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.thermostat, color: Colors.orange.shade600, size: 20),
+                          const SizedBox(width: 8),
+                          const Text("Color Temp"),
+                        ],
+                      ),
+                      Slider(
+                        value: colorTemp,
+                        min: 0.0,
+                        max: 1.0,
+                        divisions: 100,
+                        activeColor: const Color(0xFFE67E22),
+                        onChanged: (value) {
+                          setState(() => colorTemp = value);
+                          sendUpdate();
+                        },
+                      ),
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 10),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text("Cool", style: TextStyle(color: Colors.blue, fontSize: 12)),
+                            Text("Warm", style: TextStyle(color: Colors.orange, fontSize: 12)),
+                          ],
+                        ),
+                      )
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ========== PAGE 2: WiFi SCANNER (Setup Mode) ==========
+class APConnectPage extends StatefulWidget {
+  const APConnectPage({super.key});
+
+  @override
+  State<APConnectPage> createState() => _APConnectPageState();
+}
+
+class _APConnectPageState extends State<APConnectPage> {
+  List networks = [];
+  bool loading = false;
+  String? errorMessage;
+
+  Future<void> scanNetworks() async {
+    setState(() {
+      loading = true;
+      errorMessage = null;
+    });
+
+    try {
+      // Assuming you are connected to ESP32 AP (192.168.4.1)
+      final res = await http
+          .get(Uri.parse("http://192.168.4.1/scan"))
+          .timeout(const Duration(seconds: 15));
+
+      if (res.statusCode == 200) {
+        setState(() => networks = json.decode(res.body));
+      } else {
+        setState(() => errorMessage = "Scan failed: ${res.statusCode}");
+      }
+    } catch (e) {
+      setState(() => errorMessage = "Error: Connect to ESP32_WiFi first!");
+    }
+    setState(() => loading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("Setup: Step 1")),
+      body: Container(
+         decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF0A0E27), Color(0xFF1A1F3A), Color(0xFF2C3E50)],
+          ),
+        ),
+        child: Column(
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(20),
+              child: Text(
+                "1. Connect your phone to 'ESP32_WiFi'.\n2. Tap Scan below.\n3. Select your home WiFi.",
+                style: TextStyle(color: Colors.white70, height: 1.5),
+                textAlign: TextAlign.center,
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: FilledButton.icon(
+                icon: const Icon(Icons.refresh),
+                label: Text(loading ? "Scanning..." : "Scan Networks"),
+                onPressed: loading ? null : scanNetworks,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(double.infinity, 50),
+                  backgroundColor: const Color(0xFF00ACC1),
+                ),
+              ),
+            ),
+            if (errorMessage != null)
+              Padding(
+                padding: const EdgeInsets.all(20),
+                child: Text(errorMessage!, style: const TextStyle(color: Colors.red)),
+              ),
+            Expanded(
+              child: ListView.builder(
+                padding: const EdgeInsets.all(12),
+                itemCount: networks.length,
+                itemBuilder: (context, i) {
+                  return Card(
+                    color: Colors.white.withOpacity(0.1),
+                    child: ListTile(
+                      leading: const Icon(Icons.wifi, color: Colors.white),
+                      title: Text(networks[i]["ssid"], style: const TextStyle(color: Colors.white)),
+                      subtitle: Text("${networks[i]["rssi"]} dBm", style: const TextStyle(color: Colors.white70)),
+                      trailing: const Icon(Icons.arrow_forward_ios, size: 16, color: Colors.white),
+                      onTap: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (c) => WiFiPasswordPage(ssid: networks[i]["ssid"]),
+                          ),
+                        );
+                      },
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ========== PAGE 3: ENTER PASSWORD (UPDATED WITH EYE ICON) ==========
+class WiFiPasswordPage extends StatefulWidget {
+  final String ssid;
+  const WiFiPasswordPage({super.key, required this.ssid});
+
+  @override
+  State<WiFiPasswordPage> createState() => _WiFiPasswordPageState();
+}
+
+class _WiFiPasswordPageState extends State<WiFiPasswordPage> {
+  final passCtrl = TextEditingController();
+  bool loading = false;
+  // NEW: Variable to track password visibility
+  bool _isObscured = true;
+
+  Future<void> sendCredentials() async {
+    setState(() => loading = true);
+    try {
+      final body = json.encode({"ssid": widget.ssid, "password": passCtrl.text});
+      final res = await http.post(
+        Uri.parse("http://192.168.4.1/connect"),
+        headers: {"Content-Type": "application/json"},
+        body: body,
+      ).timeout(const Duration(seconds: 10));
+
+      if (res.statusCode == 200) {
+        if (mounted) {
+           Navigator.pushReplacement(
+            context,
+            MaterialPageRoute(builder: (c) => const SetupCompletePage()),
+          );
+        }
+      }
+    } catch (e) {
+      if(mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Error: $e")));
+    }
+    setState(() => loading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text("Connect to ${widget.ssid}")),
+      body: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          children: [
+            const SizedBox(height: 20),
+            TextField(
+              controller: passCtrl,
+              obscureText: _isObscured, // Uses the state variable
+              decoration: InputDecoration(
+                labelText: "WiFi Password",
+                border: const OutlineInputBorder(),
+                filled: true,
+                fillColor: const Color(0xFF1E2746),
+                // Add the Eye Icon Button
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _isObscured ? Icons.visibility : Icons.visibility_off,
+                    color: Colors.grey,
+                  ),
+                  onPressed: () {
+                    setState(() {
+                      _isObscured = !_isObscured;
+                    });
+                  },
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+            FilledButton(
+              onPressed: loading ? null : sendCredentials,
+              child: Text(loading ? "Sending..." : "Connect"),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ========== PAGE 4: SETUP COMPLETE ==========
+class SetupCompletePage extends StatelessWidget {
+  const SetupCompletePage({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("Setup Complete")),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const Icon(Icons.check_circle, color: Colors.green, size: 80),
+              const SizedBox(height: 20),
+              const Text(
+                "WiFi Credentials Sent!",
+                style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                "1. Connect your phone back to your Home WiFi.\n2. Tap the button below to control your light.",
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.grey, fontSize: 16),
+              ),
+              const SizedBox(height: 30),
+              FilledButton(
+                onPressed: () {
+                  // Go back to the main control page, clearing the setup history
+                  Navigator.pushAndRemoveUntil(
+                    context,
+                    MaterialPageRoute(builder: (c) => const LEDControlPage()),
+                    (route) => false,
+                  );
+                },
+                child: const Text("Go to Dashboard"),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
